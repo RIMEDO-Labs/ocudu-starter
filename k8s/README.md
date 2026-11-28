@@ -166,6 +166,19 @@ differences listed below.
 
    k3s has a default `local-path` StorageClass, so the MongoDB PVC is provisioned automatically.
 
+   For the compose-core variants (`gnb-lite`, `gnb-o1`, `gnb-o1-b210`) map the metrics and NETCONF NodePorts
+   instead, and for the B210 bind-mount the host's `/dev/bus/usb` into the node. A k3d node is a privileged
+   container, so without the mount it only has the USB device nodes that existed when it was created, and the
+   B210 gets a new node every time its firmware is loaded:
+
+   ```bash
+   k3d cluster create ocudu -v /dev/bus/usb:/dev/bus/usb@server:0 \
+     -p "30801:30801@server:0" -p "30830:30830@server:0" --k3s-arg "--disable=traefik@server:0"
+   ```
+
+   The node's containerd does not see the host's Docker images. `deploy.sh` imports the images of the gNB pod
+   into the cluster (`k3d image import`) on `k3d-*` contexts, pulling those it does not have locally.
+
 3. Check the CPU. The gNB requests 4 CPUs (limit 6), so the host needs about 8 cores for everything. Pick the
    image variant that matches the host: `grep -o -w -E 'avx512f|avx2' /proc/cpuinfo | sort -u`.
 
