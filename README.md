@@ -238,9 +238,10 @@ Różnice względem `gnb-o1`:
   ARFCN (dla ARFCN z n78 jest to n77, którego telefony obsługujące tylko n78 nie widzą),
 - najwęższa możliwa komórka NR (5 MHz, 7,68 Msps), żeby przez usbipd szło jak najmniej danych. Przy n78 TDD 10 MHz
   (15,36 Msps) gNB gubił bufory RX i wszystkie PRACH. n3 obsługuje większość telefonów 5G (np. Galaxy A52 5G SM-A526B),
-- `max_proc_delay` 8 (domyślnie 5) i `max_request_headroom_slots` 4 (domyślnie 0) w `ocudu_expert_phy_extensions`:
-  usbipd dostarcza próbki RX paczkami i zegar slotów skacze. 6 gubiło dużo buforów RX, przy 10 RAR nie mieścił się
-  w oknie 10 ms (maksimum dla 15 kHz).
+- `max_proc_delay` zostaje domyślne (5). Scheduler dostaje PRACH ok. 3 sloty po fakcie i wysyła RAR w slocie
+  PRACH + 3 + `max_proc_delay`, a okno RAR dla 15 kHz kończy się w PRACH + 11. Przy 8 (próba pod usbipd) każdy RAR
+  wypadał poza okno (`Could not transmit RAR within the window`, `slot_tx` = `prach_slot` + 11) i telefon nie
+  przechodził RACH.
 
 ### 5.0 Szybkie uruchomienie (np. po restarcie komputera)
 

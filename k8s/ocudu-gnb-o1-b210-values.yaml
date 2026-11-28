@@ -238,11 +238,11 @@ o1Config:
           <ocudu_expert_phy_extensions>
             <pusch_channel_estimator_td_strategy>average</pusch_channel_estimator_td_strategy>
             <pusch_channel_estimator_cfo_compensation>true</pusch_channel_estimator_cfo_compensation>
-            <!-- usbipd delivers RX samples in bursts, so the slot clock jitters: give the DL pipeline a bit more
-                 slack (default 5; 6 lost RX buffers, 10 made the RAR miss its 10-slot window) and accept requests a few slots
-                 late (default 0) instead of dropping them. -->
-            <max_proc_delay>8</max_proc_delay>
-            <max_request_headroom_slots>4</max_request_headroom_slots>
+            <!-- max_proc_delay stays at the default 5. The PRACH indication reaches the scheduler ~3 slots after
+                 the PRACH, so the RAR goes out at PRACH + 3 + max_proc_delay, and the RAR window for 15 kHz SCS
+                 ends at PRACH + 11: with 8 (tried for usbipd) every RAR missed it ("Could not transmit RAR within
+                 the window", slot_tx = prach_slot + 11). -->
+            <max_proc_delay>5</max_proc_delay>
           </ocudu_expert_phy_extensions>
           <ocudu_log_extensions>
             <filename>/var/log/ocudu/gnb.log</filename>
