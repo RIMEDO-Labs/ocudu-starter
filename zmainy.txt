@@ -1,0 +1,105 @@
+diff --git a/k8s/deploy.sh b/k8s/deploy.sh
+index ce2da7c..0e2eca2 100755
+--- a/k8s/deploy.sh
++++ b/k8s/deploy.sh
+@@ -53,6 +53,26 @@ open5gs_up() {
+   kubectl -n open5gs wait --for=condition=Available deploy --all --timeout=10m
+ }
+ 
++# k3d nodes run their own containerd, which does not see the host's Docker images (on Docker Desktop they are
++# shared). Import the gNB pod's images, pulling those that are missing locally.
++# Arguments: helm -f values arguments.
++k3d_import_images() {
++  [[ "$CONTEXT" == k3d-* ]] || return 0
++  local img imgs=()
++  while read -r img; do
++    if docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img"; then
++      imgs+=("$img")
++    else
++      echo "warning: cannot pull $img, leaving it to the cluster" >&2
++    fi
++  done < <(helm template gnb "$OCUDU_HELM/charts/ocudu-gnb" "$@" |
++    sed -n 's/^ *image: *["'\'']\{0,1\}\([^"'\'' ]*\)["'\'']\{0,1\} *$/\1/p' | sort -u)
++  if ((${#imgs[@]})); then
++    log "Importing images into k3d cluster ${CONTEXT#k3d-}"
++    k3d image import -c "${CONTEXT#k3d-}" "${imgs[@]}"
++  fi
++}
++
+ # Arguments: values files, relative to k8s/ or absolute.
+ gnb_up() {
+   local values_args=() v
+@@ -71,6 +91,8 @@ gnb_up() {
+     values_args+=(-f "$v")
+   done
+ 
++  k3d_import_images "${values_args[@]}"
++
+   log "OCUDU gNB"
+   kubectl create namespace ran --dry-run=client -o yaml | kubectl apply -f -
+   kubectl label ns ran pod-security.kubernetes.io/enforce=privileged --overwrite
+@@ -142,6 +164,18 @@ b210_find() {
+     --entrypoint uhd_find_devices "$1" --args type=b200
+ }
+ 
++# On k3d the node must see the B210's current device node, which only happens with /dev/bus/usb bind-mounted.
++b210_check_k3d() {
++  [[ "$CONTEXT" == k3d-* ]] || return 0
++  local node="k3d-${CONTEXT#k3d-}-server-0" dev
++  dev="$(lsusb -d 2500:0020 | awk '{print $2 "/" $4}' | tr -d : | head -1)"
++  [[ -n "$dev" ]] && docker exec "$node" test -e "/dev/bus/usb/$dev" && return 0
++  echo "The B210 (/dev/bus/usb/${dev:-?}) is not visible in $node. Recreate the cluster with the USB mount:" >&2
++  echo "  k3d cluster create ${CONTEXT#k3d-} -v /dev/bus/usb:/dev/bus/usb@server:0 \\" >&2
++  echo "    -p \"30801:30801@server:0\" -p \"30830:30830@server:0\" --k3s-arg \"--disable=traefik@server:0\"" >&2
++  exit 1
++}
++
+ b210_prepare() {
+   local values="$K8S_DIR/ocudu-gnb-o1-b210-values.yaml" repo tag image
+   repo="$(sed -n 's/^  repository: *//p' "$values" | head -1)"
+@@ -150,11 +184,11 @@ b210_prepare() {
+   log "USRP B210: loading firmware ($image)"
+   # On a cold B210 this call loads the firmware and then reports "No UHD Devices Found": the device drops off
+   # the bus and comes back with a new number (usbipd --auto-attach re-attaches it). So only the retries decide.
+-  if b210_find "$image"; then echo "B210 ready"; return 0; fi
++  if b210_find "$image"; then b210_check_k3d; echo "B210 ready"; return 0; fi
+   echo "waiting for the B210 to come back..."
+   for _ in $(seq 30); do
+     sleep 2
+-    if b210_find "$image" >/dev/null 2>&1; then echo "B210 ready"; return 0; fi
++    if b210_find "$image" >/dev/null 2>&1; then b210_check_k3d; echo "B210 ready"; return 0; fi
+   done
+   echo "No B210 in the Docker VM. On Windows attach it with usbipd-win first (README, section 5):" >&2
+   echo "  usbipd list                                        # B210 = 2500:0020" >&2
+diff --git a/k8s/ocudu-gnb-o1-b210-values.yaml b/k8s/ocudu-gnb-o1-b210-values.yaml
+index 3b5f539..3916c09 100644
+--- a/k8s/ocudu-gnb-o1-b210-values.yaml
++++ b/k8s/ocudu-gnb-o1-b210-values.yaml
+@@ -238,11 +238,11 @@ o1Config:
+           <ocudu_expert_phy_extensions>
+             <pusch_channel_estimator_td_strategy>average</pusch_channel_estimator_td_strategy>
+             <pusch_channel_estimator_cfo_compensation>true</pusch_channel_estimator_cfo_compensation>
+-            <!-- usbipd delivers RX samples in bursts, so the slot clock jitters: give the DL pipeline a bit more
+-                 slack (default 5; 6 lost RX buffers, 10 made the RAR miss its 10-slot window) and accept requests a few slots
+-                 late (default 0) instead of dropping them. -->
+-            <max_proc_delay>8</max_proc_delay>
+-            <max_request_headroom_slots>4</max_request_headroom_slots>
++            <!-- max_proc_delay stays at the default 5. The PRACH indication reaches the scheduler ~3 slots after
++                 the PRACH, so the RAR goes out at PRACH + 3 + max_proc_delay, and the RAR window for 15 kHz SCS
++                 ends at PRACH + 11: with 8 (tried for usbipd) every RAR missed it ("Could not transmit RAR within
++                 the window", slot_tx = prach_slot + 11). -->
++            <max_proc_delay>5</max_proc_delay>
+           </ocudu_expert_phy_extensions>
+           <ocudu_log_extensions>
+             <filename>/var/log/ocudu/gnb.log</filename>
+diff --git a/open5gs/subscriber_db.csv b/open5gs/subscriber_db.csv
+index fe21cd5..eb58787 100644
+--- a/open5gs/subscriber_db.csv
++++ b/open5gs/subscriber_db.csv
+@@ -2,4 +2,5 @@
+ # Format: Name,IMSI,Key,OP_Type,OP/OPc,AMF,QCI,IP_alloc (no blank lines: every non-# line must have 8 fields)
+ # AMF 9001 keeps the separation bit that 5G AKA needs.
+ ocudu-default,001010123456780,00112233445566778899aabbccddeeff,opc,63bfa50ee6523365ff14c1f45f88737d,8000,9,10.45.1.2
+-amarisoft-sim,001010123456789,00112233445566778899aabbccddeeff,opc,000102030405060708090A0B0C0D0E0F,9001,9,10.45.2.2
++amarisoft-sim,001010000000001,00112233445566778899aabbccddeeff,opc,000102030405060708090A0B0C0D0E0F,9001,9,10.45.2.2
++amari-sim,001010123456789,00112233445566778899aabbccddeeff,opc,000102030405060708090A0B0C0D0E0F,9001,9,10.45.2.2

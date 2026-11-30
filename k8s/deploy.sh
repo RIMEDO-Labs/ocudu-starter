@@ -53,6 +53,26 @@ open5gs_up() {
   kubectl -n open5gs wait --for=condition=Available deploy --all --timeout=10m
 }
 
+# k3d nodes run their own containerd, which does not see the host's Docker images (on Docker Desktop they are
+# shared). Import the gNB pod's images, pulling those that are missing locally.
+# Arguments: helm -f values arguments.
+k3d_import_images() {
+  [[ "$CONTEXT" == k3d-* ]] || return 0
+  local img imgs=()
+  while read -r img; do
+    if docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img"; then
+      imgs+=("$img")
+    else
+      echo "warning: cannot pull $img, leaving it to the cluster" >&2
+    fi
+  done < <(helm template gnb "$OCUDU_HELM/charts/ocudu-gnb" "$@" |
+    sed -n 's/^ *image: *["'\'']\{0,1\}\([^"'\'' ]*\)["'\'']\{0,1\} *$/\1/p' | sort -u)
+  if ((${#imgs[@]})); then
+    log "Importing images into k3d cluster ${CONTEXT#k3d-}"
+    k3d image import -c "${CONTEXT#k3d-}" "${imgs[@]}"
+  fi
+}
+
 # Arguments: values files, relative to k8s/ or absolute.
 gnb_up() {
   local values_args=() v
@@ -70,6 +90,8 @@ gnb_up() {
     [[ "$v" == /* ]] || v="$K8S_DIR/$v"
     values_args+=(-f "$v")
   done
+
+  k3d_import_images "${values_args[@]}"
 
   log "OCUDU gNB"
   kubectl create namespace ran --dry-run=client -o yaml | kubectl apply -f -
@@ -142,6 +164,18 @@ b210_find() {
     --entrypoint uhd_find_devices "$1" --args type=b200
 }
 
+# On k3d the node must see the B210's current device node, which only happens with /dev/bus/usb bind-mounted.
+b210_check_k3d() {
+  [[ "$CONTEXT" == k3d-* ]] || return 0
+  local node="k3d-${CONTEXT#k3d-}-server-0" dev
+  dev="$(lsusb -d 2500:0020 | awk '{print $2 "/" $4}' | tr -d : | head -1)"
+  [[ -n "$dev" ]] && docker exec "$node" test -e "/dev/bus/usb/$dev" && return 0
+  echo "The B210 (/dev/bus/usb/${dev:-?}) is not visible in $node. Recreate the cluster with the USB mount:" >&2
+  echo "  k3d cluster create ${CONTEXT#k3d-} -v /dev/bus/usb:/dev/bus/usb@server:0 \\" >&2
+  echo "    -p \"30801:30801@server:0\" -p \"30830:30830@server:0\" --k3s-arg \"--disable=traefik@server:0\"" >&2
+  exit 1
+}
+
 b210_prepare() {
   local values="$K8S_DIR/ocudu-gnb-o1-b210-values.yaml" repo tag image
   repo="$(sed -n 's/^  repository: *//p' "$values" | head -1)"
@@ -150,11 +184,11 @@ b210_prepare() {
   log "USRP B210: loading firmware ($image)"
   # On a cold B210 this call loads the firmware and then reports "No UHD Devices Found": the device drops off
   # the bus and comes back with a new number (usbipd --auto-attach re-attaches it). So only the retries decide.
-  if b210_find "$image"; then echo "B210 ready"; return 0; fi
+  if b210_find "$image"; then b210_check_k3d; echo "B210 ready"; return 0; fi
   echo "waiting for the B210 to come back..."
   for _ in $(seq 30); do
     sleep 2
-    if b210_find "$image" >/dev/null 2>&1; then echo "B210 ready"; return 0; fi
+    if b210_find "$image" >/dev/null 2>&1; then b210_check_k3d; echo "B210 ready"; return 0; fi
   done
   echo "No B210 in the Docker VM. On Windows attach it with usbipd-win first (README, section 5):" >&2
   echo "  usbipd list                                        # B210 = 2500:0020" >&2
